@@ -55,7 +55,7 @@ def main():
     root = Path(args.site).resolve()
     manifest = json.loads((root / "lab.json").read_text(encoding="utf-8"))
     server = ThreadingHTTPServer(("0.0.0.0", args.port), build_handler(root, manifest))
-    print(f"交接台发布于 http://127.0.0.1:{args.port} （业主入口 /，工长入口 /foreman.html）", flush=True)
+    print(f"既有家具归位工作台发布于 http://127.0.0.1:{args.port} （柜台入口 / 即 dist/index.html）", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

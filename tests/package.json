@@ -1,13 +1,14 @@
 {
-  "name": "handover-console-tests",
+  "name": "furniture-return-workbench-tests",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "住宅区域交接台 Chromium 验证（Playwright）",
+  "description": "既有家具归位工作台（173-5）Chromium 验证：键盘续读/分段恢复/DOM 行数上限/逐标签归位与幂等",
   "scripts": {
-    "test": "node verify.mjs"
+    "test": "node verify.mjs",
+    "verify": "node verify.mjs"
   },
-  "devDependencies": {
+  "dependencies": {
     "playwright": "1.65.1"
   }
 }

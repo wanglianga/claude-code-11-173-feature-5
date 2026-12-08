@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23173e73'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle' fill='white' font-family='sans-serif'%3E%E5%BD%92%3C/text%3E%3C/svg%3E">
+<title>既有家具归位工作台 · E17 东卧室</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+:root{
+  --ink:#182536; --muted:#5b6b80; --line:#a4b3c6; --bg:#f4f7fa; --panel:#ffffff;
+  --blue:#173e73; --blue-bg:#e8f0fb; --green:#1d7a43; --green-bg:#e6f5ec;
+  --amber:#9a6200; --amber-bg:#fdf3e0; --red:#b3261e; --red-bg:#fbeae9;
+  --focus:#0b5cad;
+}
+body{font:16px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  margin:0 auto; max-width:960px; padding:0 16px 48px; color:var(--ink); background:var(--bg)}
+header.topbar{padding:22px 0 6px}
+h1{font-size:26px;margin:0 0 4px}
+.sub{margin:0 0 12px;color:var(--muted)}
+.identity{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+.identity div{background:var(--blue-bg);border:1px solid #b9cfe9;border-radius:8px;padding:6px 12px;min-width:150px}
+.identity dt{font-size:12px;color:var(--muted);letter-spacing:.08em}
+.identity dd{margin:0;font-weight:600;color:var(--blue)}
+.panel{background:var(--panel);padding:14px 16px;margin:14px 0;border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 1px 2px rgba(24,37,54,.05)}
+h2{font-size:18px;margin:0 0 10px}
+h3{font-size:15px;margin:14px 0 6px;color:var(--blue)}
+#catalog{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px}
+.dir-item{display:grid;grid-template-columns:auto 1fr;grid-template-areas:"tag badge" "body body";
+  align-items:start;gap:8px 10px;text-align:left;margin:0;padding:10px 12px;border:1.5px solid var(--line);
+  border-radius:10px;background:#fbfdff;cursor:pointer;font:inherit;color:var(--ink)}
+.dir-item:hover{border-color:var(--blue);background:var(--blue-bg)}
+.dir-item[aria-pressed="true"]{border-color:var(--blue);box-shadow:0 0 0 2px rgba(23,62,115,.18);background:var(--blue-bg)}
+.dir-item:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.dir-tag{grid-area:tag;font-weight:800;font-size:18px;background:var(--blue);color:#fff;border-radius:7px;
+  min-width:52px;text-align:center;padding:4px 8px;letter-spacing:.04em}
+.dir-body{grid-area:body;display:flex;flex-direction:column;gap:2px;min-width:0}
+.dir-name{font-weight:700}
+.dir-meta{font-size:12.5px;color:var(--muted)}
+.dir-badge{grid-area:badge;justify-self:end;align-self:start;font-size:12.5px;font-weight:700;border-radius:999px;
+  padding:3px 10px;max-width:100%;background:#eef2f7;color:var(--muted);border:1px solid var(--line);
+  white-space:normal;text-align:center;line-height:1.35}
+.dir-item.is-done .dir-badge{background:var(--green-bg);color:var(--green);border-color:#9cd3b2}
+.dir-item.is-pending .dir-badge{background:var(--amber-bg);color:var(--amber);border-color:#e6c98f}
+.chosen{margin:12px 2px 4px;font-weight:700;color:var(--blue)}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+button{font:inherit;margin:0;padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;
+  color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--blue)}
+button:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+button.primary{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:700}
+button.primary:hover{background:#0f2f5c}
+button.confirm{background:var(--green);border-color:var(--green);color:#fff;font-weight:700}
+button.confirm:hover{background:#166135}
+button.seal{background:var(--amber-bg);border-color:#e0bd77;color:var(--amber);font-weight:700}
+button.warn{background:var(--red-bg);border-color:#e2a39f;color:var(--red);font-weight:700}
+.result{display:block;min-height:24px;margin:8px 0 4px;padding:8px 12px;border-radius:8px;background:#f0f3f7;
+  border:1px dashed var(--line);color:var(--ink);font-weight:600}
+.result:empty{display:none}
+.result.ok{background:var(--green-bg);border-color:#9cd3b2;color:var(--green)}
+.result.reject{background:var(--red-bg);border-color:#e2a39f;color:var(--red)}
+.result.info{background:var(--amber-bg);border-color:#e6c98f;color:var(--amber)}
+.summary{margin:6px 2px;font-weight:700}
+.metrics{display:block;margin-top:8px;font-size:13px;color:var(--blue);background:var(--blue-bg);
+  border:1px solid #b9cfe9;border-radius:8px;padding:8px 12px}
+.hist-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0}
+.hist-toolbar .spacer{flex:1}
+.pos-readout{font-weight:700;color:var(--blue);font-variant-numeric:tabular-nums}
+.kbd-hint{font-size:12.5px;color:var(--muted);margin:4px 0 8px}
+.lines{list-style:none;margin:0;padding:0;max-height:264px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:#fcfdff}
+.lines li{padding:7px 12px;border-bottom:1px solid #e6ebf2;cursor:pointer;font-variant-numeric:tabular-nums}
+.lines li:last-child{border-bottom:none}
+.lines li:hover{background:var(--blue-bg)}
+.lines li.active{background:#d7e6fa;box-shadow:inset 4px 0 0 var(--blue);font-weight:700}
+.lines li:focus-visible{outline:3px solid var(--focus);outline-offset:-3px;background:#d7e6fa}
+.parked{list-style:none;margin:0;padding:0}
+.receipts,.custody{list-style:none;margin:6px 0;padding:0}
+.receipts li,.custody li{padding:8px 12px;margin:6px 0;border-radius:8px;font-size:14px;
+  border:1px solid #9cd3b2;background:var(--green-bg);color:#145c33}
+.custody li{border-color:#e6c98f;background:var(--amber-bg);color:#6f4700}
+.room-board{margin:8px 2px 0;padding:8px 12px;border-radius:8px;background:#eef2f7;border:1px solid var(--line);font-weight:600}
+.foot{color:var(--muted);font-size:12.5px;text-align:center;margin-top:18px}
+@media (max-width:640px){#catalog{grid-template-columns:1fr}.dir-badge{justify-self:start}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <h1>既有家具归位工作台</h1>
+  <p class="sub">家具归位柜台 · 工作人员逐件按标签核对实物收讫，并查看交接流转历史</p>
+  <dl class="identity" aria-label="沿用住宅交接台的房间号、住户与工长身份">
+    <div><dt>房间号</dt><dd id="room-context">E17 · 东卧室</dd></div>
+    <div><dt>住户</dt><dd id="resident">林晚晴（业主）</dd></div>
+    <div><dt>工长</dt><dd id="foreman">赵磊 · 工组 HJ-E17</dd></div>
+    <div><dt>柜台</dt><dd>家具归位柜台（工作人员）</dd></div>
+  </dl>
+</header>
+
+<main id="app">
+  <section class="panel" aria-labelledby="catalog-h">
+    <h2 id="catalog-h">家具目录（六件 · 逐件按标签确认）</h2>
+    <nav id="catalog" aria-label="家具目录，可用 Tab 与 Enter 键盘操作">
+      <button type="button" class="dir-item" id="A01" data-item="A01" aria-pressed="true">
+        <span class="dir-tag">A01</span>
+        <span class="dir-body">
+          <span class="dir-name">旧木椅（同款椅 · 甲）</span>
+          <span class="dir-meta">东卧室 · 末条地点 E17 原位 · 流转记录 180 条</span>
+        </span>
+        <span class="dir-badge" data-badge="A01">待核对</span>
+      </button>
+      <button type="button" class="dir-item" id="A02" data-item="A02" aria-pressed="false">
+        <span class="dir-tag">A02</span>
+        <span class="dir-body">
+          <span class="dir-name">旧木椅（同款椅 · 乙 · 外观同 A01）</span>
+          <span class="dir-meta">东卧室 · 末条地点 TMP 临时区 · 流转记录 180 条</span>
+        </span>
+        <span class="dir-badge" data-badge="A02">待核对</span>
+      </button>
+      <button type="button" class="dir-item" id="A03" data-item="A03" aria-pressed="false">
+        <span class="dir-tag">A03</span>
+        <span class="dir-body">
+          <span class="dir-name">松木五斗柜</span>
+          <span class="dir-meta">东卧室 · 末条地点 E19 原位 · 流转记录 48 条</span>
+        </span>
+        <span class="dir-badge" data-badge="A03">待核对</span>
+      </button>
+      <button type="button" class="dir-item" id="A04" data-item="A04" aria-pressed="false">
+        <span class="dir-tag">A04</span>
+        <span class="dir-body">
+          <span class="dir-name">胡桃木床头柜</span>
+          <span class="dir-meta">东卧室 · 末条地点 E20 原位 · 流转记录 36 条</span>
+        </span>
+        <span class="dir-badge" data-badge="A04">待核对</span>
+      </button>
+      <button type="button" class="dir-item" id="A05" data-item="A05" aria-pressed="false">
+        <span class="dir-tag">A05</span>
+        <span class="dir-body">
+          <span class="dir-name">橡木书桌</span>
+          <span class="dir-meta">东卧室 · 末条地点 E21 原位 · 流转记录 52 条</span>
+        </span>
+        <span class="dir-badge" data-badge="A05">待核对</span>
+      </button>
+      <button type="button" class="dir-item is-pending" id="G06" data-item="G06" aria-pressed="false">
+        <span class="dir-tag">G06</span>
+        <span class="dir-body">
+          <span class="dir-name">封签柜（铅封完好）</span>
+          <span class="dir-meta">东卧室归属 · 仍在临时保管处 TMP · 流转记录 64 条</span>
+        </span>
+        <span class="dir-badge" data-badge="G06">待归 · TMP</span>
+      </button>
+    </nav>
+
+    <p id="chosen" class="chosen" aria-live="polite">当前物件：A01 · 旧木椅（同款椅 · 甲）</p>
+
+    <div class="actions">
+      <button type="button" id="read" class="primary">打开流转历史</button>
+      <button type="button" id="receive" class="confirm">确认所选归位（A01）</button>
+      <button type="button" id="seal-check" class="seal">核对 G06 封签</button>
+      <button type="button" id="unknown" class="warn">确认无标签椅</button>
+      <button type="button" id="reset">重置本台演练</button>
+    </div>
+
+    <output id="result" class="result" aria-live="assertive"></output>
+    <p id="summary" class="summary"></p>
+    <output id="row-metrics" class="metrics" aria-live="polite"
+      data-leave-retained="0" data-restore-created="0" data-peak="0"></output>
+  </section>
+
+  <section id="history" class="panel history-panel" hidden aria-labelledby="history-h">
+    <h2 id="history-h">交接流转历史 · <span id="history-item">A01</span></h2>
+    <div class="hist-toolbar">
+      <span id="pos-readout" class="pos-readout">尚未载入</span>
+      <span class="spacer"></span>
+      <button type="button" id="first">首条 / 首段</button>
+      <button type="button" id="prev">上一段</button>
+      <button type="button" id="next">下一段</button>
+      <button type="button" id="last">末段 / 末条</button>
+      <button type="button" id="close" class="primary">返回目录</button>
+    </div>
+    <p class="kbd-hint">键盘操作：↑ / ↓ 逐条续读（A01 到第 30 条后再按 ↓ 即进入第 2 段第 31 条）；PgUp / PgDn 翻段；Home / End 直达首条 / 末条。每段仅挂载 30 条。</p>
+    <ol id="lines" class="lines" aria-label="当前段流转记录（窗口化渲染）"></ol>
+    <ol id="parked" class="parked" hidden aria-hidden="true" aria-label="暂离物件保留段（隐藏但仍在 DOM，计入条目上限）"></ol>
+  </section>
+
+  <section class="panel" aria-labelledby="ledger-h">
+    <h2 id="ledger-h">实物收讫台账</h2>
+    <ul id="receipts" class="receipts" aria-label="归位收讫回执"></ul>
+    <h3>封签核对记录（非归位收讫）</h3>
+    <ul id="custody-log" class="custody"></ul>
+    <p id="room-board" class="room-board"></p>
+  </section>
+</main>
+
+<footer class="foot">纯前端静态演练：数据来自 /history.json，状态仅存本机 localStorage；沿用 E17 东卧室房间号、住户与工长身份，不接真实门锁、无后端写入。</footer>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

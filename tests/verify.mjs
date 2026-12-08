@@ -1,237 +1,445 @@
-// Chromium 验证脚本：冷开字节预算、请求统计、交接全流程竞态与幂等演练。
-// 运行：NODE_PATH 指向全局 playwright，或先 npm i（PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1）。
-import { chromium } from 'playwright';
+// 既有家具归位工作台（question 173-5）Chromium 验证脚本（Playwright）。
+//
+// 完整复刻题面序列：
+//   目录冷开 -> 键盘打开 A01 流转历史 -> 逐条到第 30、31 条（跨段）->
+//   切 A02 并读末条（须为 A02 · 180 · TMP，不得串成 A01/E17）->
+//   切回 A01 再开历史须恢复到离开前所在段（第 2 段 31–60，游标 31）->
+//   返回 A02 目录入口且焦点回到 #A02 -> 实际确认 A02 归位 ->
+//   无标签椅被拒、同号复核无新增回执、逐件确认 A01/A03/A04/A05 ->
+//   五件已归且 G06 待归（TMP）。
+//
+// 全程用 MutationObserver + 4ms 采样统计挂在 DOM 的 li[data-history-row] 峰值
+// （#lines 可见段 + #parked 隐藏段都计入），硬上限 70。
+// 运行：node verify.mjs（优先解析 tests/node_modules 的 playwright；
+//       若未 npm install，则回退到本机全局预装的 /opt/node-22/lib/node_modules/playwright）。
+//       也可用 BASE_URL 改地址。
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8080';
-const KIB = 1024;
-const BUDGET = 48 * KIB;
-const results = { startedAt: new Date().toISOString(), base: BASE, checks: [], coldStarts: [] };
+const ROW_CAP = 70;
+
+const results = {
+  startedAt: new Date().toISOString(),
+  base: BASE,
+  question: '173-5',
+  checks: [],
+  metrics: {},
+  coldProbe: null,
+  scenario: null,
+};
 let failures = 0;
 
 function check(name, ok, detail = '') {
-  results.checks.push({ name, ok, detail });
+  results.checks.push({ name, ok: !!ok, detail: String(detail) });
   if (!ok) failures += 1;
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-async function resourceMetrics(page) {
-  return page.evaluate(() =>
-    performance.getEntriesByType('resource')
-      .concat(performance.getEntriesByType('navigation').filter((e) => e.name.startsWith('http')))
-      .map((e) => ({ name: e.name.replace(location.origin, ''), transferSize: e.transferSize, decodedBodySize: e.decodedBodySize }))
-      .filter((e, i, arr) => arr.findIndex((x) => x.name === e.name) === i)
-  );
+async function loadPlaywright() {
+  try {
+    return await import('playwright');
+  } catch {
+    return await import(pathToFileURL('/opt/node-22/lib/node_modules/playwright/index.js').href);
+  }
 }
 
-function sum(entries) {
-  return entries.reduce((acc, e) => acc + e.transferSize, 0);
-}
-
-async function waitRoom(page, label) {
-  await page.waitForFunction((t) => document.getElementById('room').textContent.startsWith(t), label, { timeout: 5000 });
-  return page.locator('#room').textContent();
-}
-
-async function newContext(browser) {
-  return browser.newContext({ cacheEnabled: false }); // 真冷开：禁用 HTTP 缓存，模拟首次打开
-}
-
-async function coldStartProbe(browser, entry, role) {
-  const context = await newContext(browser);
-  const page = await context.newPage();
-  const seen = [];
-  page.on('response', (r) => seen.push(new URL(r.url()).pathname));
-
-  await page.goto(BASE + entry, { waitUntil: 'domcontentloaded' });
-  const eastLine = await waitRoom(page, '东卧室');
-  const phase1 = await resourceMetrics(page);
-  const phase1Bytes = sum(phase1);
-
-  await page.click('[data-room=west]');
-  const westLine = await waitRoom(page, '西卧室');
-  const afterWest = await resourceMetrics(page);
-  const westAdd = afterWest.filter((e) => !phase1.some((p) => p.name === e.name));
-
-  await page.click('[data-room=east]');
-  await waitRoom(page, '东卧室');
-  const afterBack = await resourceMetrics(page);
-  const backAdd = afterBack.filter((e) => !afterWest.some((p) => p.name === e.name));
-
-  await page.click('#history');
-  await page.waitForFunction(() => document.getElementById('archive').dataset.loaded === '1');
-  const afterArchive = await resourceMetrics(page);
-  const archiveAdd = afterArchive.filter((e) => !afterBack.some((p) => p.name === e.name));
-
-  const probe = {
-    role,
-    entry,
-    phase1_onlyEast: {
-      requests: phase1.length,
-      transferBytes: phase1Bytes,
-      transferKiB: +(phase1Bytes / KIB).toFixed(2),
-      within48KiB: phase1Bytes <= BUDGET,
-      resources: phase1,
-      roomResult: eastLine,
-    },
-    phase2_switchWest: {
-      addedRequests: westAdd.length,
-      addedBytes: sum(westAdd),
-      resources: westAdd,
-      roomResult: westLine,
-    },
-    phase3_backToEast: { addedRequests: backAdd.length, addedBytes: sum(backAdd), resources: backAdd },
-    phase4_openArchive: { addedRequests: archiveAdd.length, addedBytes: sum(archiveAdd), resources: archiveAdd },
-    allResponseOrder: seen,
+// 页面侧常驻计量：从首个文档开始采样历史条目与全部 <li> 的 DOM 峰值。
+const CAP_MONITOR = `
+  window.__cap = { maxHist: 0, maxAllLi: 0, ticks: 0, mutations: 0, histSeries: [] };
+  const histCount = () => document.querySelectorAll('li[data-history-row]').length;
+  const allLiCount = () => document.querySelectorAll('li').length;
+  const sample = () => {
+    const h = histCount(), a = allLiCount();
+    if (h > window.__cap.maxHist) { window.__cap.maxHist = h; window.__cap.histSeries.push({ t: performance.now(), h }); }
+    if (a > window.__cap.maxAllLi) window.__cap.maxAllLi = a;
+    window.__cap.ticks += 1;
   };
-  results.coldStarts.push(probe);
+  setInterval(sample, 4);
+  sample();
+  const startObserver = () => {
+    try {
+      new MutationObserver(() => { window.__cap.mutations += 1; sample(); })
+        .observe(document, { childList: true, subtree: true });
+    } catch (e) { window.__cap.observerError = String(e); }
+  };
+  if (document.documentElement) startObserver();
+  else document.addEventListener('readystatechange', startObserver, { once: true });
+`;
 
-  check(`[${role}] 冷开首份房间资料稳定前总量 ≤ 48 KiB`, phase1Bytes <= BUDGET,
-    `${phase1Bytes} B (${(phase1Bytes / KIB).toFixed(2)} KiB)`);
-  check(`[${role}] 冷开只请求东卧室资料，未预取 west/archive`,
-    !phase1.some((e) => e.name.includes('west.json') || e.name.includes('archive.json')),
-    phase1.map((e) => e.name).join(', '));
-  check(`[${role}] 切到西卧室只新增 west.json 一个请求`, westAdd.length === 1 && westAdd[0].name === '/west.json',
-    JSON.stringify(westAdd.map((e) => e.name)));
-  check(`[${role}] 回切东卧室零新增请求（内存缓存命中）`, backAdd.length === 0, JSON.stringify(backAdd.map((e) => e.name)));
-  check(`[${role}] 详细归档仅在点击后下载`, archiveAdd.length === 1 && archiveAdd[0].name === '/archive.json',
-    JSON.stringify(archiveAdd.map((e) => `${e.name} ${e.transferSize}B`)));
-  check(`[${role}] 两间房均查到真实资料`, eastLine.includes('E17') && westLine.includes('W08'),
-    `east=${eastLine} | west=${westLine}`);
+async function readHistoryData() {
+  const resp = await fetch(`${BASE}/history.json`);
+  if (!resp.ok) throw new Error(`无法读取 history.json: ${resp.status}`);
+  return resp.json();
+}
+
+// ---------- 一、目录冷开 / 懒加载探针（禁缓存真冷开） ----------
+async function coldOpenProbe(browser, history) {
+  const context = await browser.newContext({ cacheEnabled: false });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const paths = [];
+  page.on('response', (r) => paths.push(new URL(r.url()).pathname));
+
+  await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#catalog .dir-item', { timeout: 8000 });
+  await page.waitForFunction(() => window.__furniture && window.__furniture.version, { timeout: 8000 });
+
+  const dirIds = await page.$$eval('#catalog .dir-item', (bs) => bs.map((b) => b.dataset.item));
+  check('[冷开] 目录一次性列出六件家具标签', dirIds.length === 6 &&
+    ['A01', 'A02', 'A03', 'A04', 'A05', 'G06'].every((id) => dirIds.includes(id)),
+    dirIds.join(','));
+
+  const identity = await page.evaluate(() => ({
+    room: document.getElementById('room-context').textContent,
+    resident: document.getElementById('resident').textContent,
+    foreman: document.getElementById('foreman').textContent,
+    identityText: document.querySelector('.identity').textContent,
+    h1: document.querySelector('h1').textContent,
+  }));
+  check('[冷开] 沿用房间号 E17 / 东卧室', identity.room.includes('E17') && identity.room.includes('东卧室'), identity.room);
+  check('[冷开] 沿用住户身份', identity.identityText.includes('住户') && identity.resident.includes('林晚晴'), identity.resident);
+  check('[冷开] 沿用工长身份（HJ-E17）', identity.identityText.includes('工长') && identity.foreman.includes('赵磊') && identity.foreman.includes('HJ-E17'), identity.foreman);
+  check('[冷开] 标题为既有家具归位工作台', identity.h1.includes('既有家具归位'), identity.h1);
+
+  const coldRows = await page.locator('li[data-history-row]').count();
+  check('[冷开] 目录冷开不挂载任何历史条目（0 行）', coldRows === 0, `rows=${coldRows}`);
+  check('[冷开] 冷开阶段未请求 history.json（历史懒加载）', !paths.includes('/history.json'), paths.join(', '));
+  check('[冷开] 冷开无页面脚本错误', errors.length === 0, errors.join(' | '));
+
+  // 键盘打开 A01 并直达末条，确认冷开上下文数据正确（末条 E17）。
+  await page.focus('#A01');
+  await page.keyboard.press('Enter');
+  await page.focus('#read');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#lines li[data-n="1"]', { timeout: 8000 });
+  await page.keyboard.press('End');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '180', { timeout: 5000 });
+  const a01Last = await page.locator('#lines li[aria-current="true"]').textContent();
+  check('[冷开] 键盘打开 A01 并 End 到末条为 A01 · 180 · E17', a01Last.trim() === history.A01[179], a01Last.trim());
+  check('[冷开] 打开历史后才请求 history.json（恰好一次）', paths.filter((p) => p === '/history.json').length === 1,
+    paths.filter((p) => p.includes('history')).join(','));
+
+  await page.screenshot({ path: join(HERE, 'results', 'shot-cold-a01-end.png'), fullPage: true });
   await context.close();
+  results.coldProbe = { dirIds, paths, errors, a01Last: a01Last.trim() };
 }
 
-async function text(page, sel) {
-  return (await page.locator(sel).textContent()).trim();
-}
+// ---------- 二、题面主序列 + 全程 DOM 行上限采样 ----------
+async function mainScenario(browser, history) {
+  const context = await browser.newContext({ cacheEnabled: false });
+  await context.addInitScript(CAP_MONITOR);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push('pageerror: ' + String(e)));
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const text = m.text();
+    // 忽略静态服务器下 favicon 等资源 404 的浏览器资源日志，脚本错误以 pageerror 为准。
+    if (/Failed to load resource|favicon|ERR_|404/.test(text)) return;
+    errors.push('console.error: ' + text);
+  });
 
-async function drill(browser) {
-  const context = await newContext(browser);
-  // 同一上下文两个页面：同源共享 localStorage 与 BroadcastChannel，模拟业主手机与工长页面
-  const resetPage = await context.newPage();
-  await resetPage.goto(BASE + '/index.html?reset=1');
-  await resetPage.close();
+  await page.goto(`${BASE}/?reset=1`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#catalog .dir-item', { timeout: 8000 });
+  await page.waitForFunction(() => window.__furniture, { timeout: 8000 });
+  await page.waitForTimeout(120); // 让初始采样跑几轮
 
-  const owner = await context.newPage();
-  const foreman = await context.newPage();
-  await owner.goto(BASE + '/index.html');
-  await foreman.goto(BASE + '/foreman.html');
-  await waitRoom(owner, '东卧室');
-  await waitRoom(foreman, '东卧室');
+  const capAt = () => page.evaluate(() => ({ ...window.__cap }));
+  const histRowCount = () => page.locator('li[data-history-row]').count();
+  const activeN = () => page.locator('#lines li[aria-current="true"]').getAttribute('data-n');
+  const readout = () => page.locator('#pos-readout').textContent();
 
-  // 0. 角色分权：两个入口互无对方操作
-  check('业主入口无工长操作（登记清理/刷新/入场）',
-    await owner.locator('#clean,#refresh,#enter').count() === 0);
-  check('工长入口无业主确认按钮', await foreman.locator('#submit').count() === 0);
-  await owner.screenshot({ path: join(HERE, 'results', 'shot-owner-initial.png'), fullPage: true });
-  await foreman.screenshot({ path: join(HERE, 'results', 'shot-foreman-initial.png'), fullPage: true });
+  // 1) 键盘打开 A01 历史 -----------------------------------------------------
+  await page.focus('#A01');
+  await page.keyboard.press('Enter');
+  await page.focus('#read');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#lines li[data-item="A01"][data-n="1"]', { timeout: 8000 });
+  await page.waitForFunction(() => document.getElementById('pos-readout').textContent.includes('第 1 / 180'), { timeout: 5000 });
+  check('[序列] 键盘打开 A01 流转历史，首条为 A01 · 001',
+    (await page.locator('#lines li[data-n="1"]').textContent()).trim() === history.A01[0],
+    (await page.locator('#lines li[data-n="1"]').textContent()).trim());
+  check('[兼容] 历史行同时带旧版 data-history 与新版 data-history-row 标记（首段 30 行）',
+    await page.locator('#lines li[data-history][data-history-row]').count() === 30,
+    `both=${await page.locator('#lines li[data-history][data-history-row]').count()} legacyOnly=${await page.locator('#lines li[data-history]:not([data-history-row])').count()}`);
 
-  // 1. 初始事实
-  check('初始：东卧室工长占用', (await text(owner, '#f-occupant')).includes('工组使用'));
-  check('初始：工长授权有效', (await text(foreman, '#f-auth')).includes('授权有效'));
-  await foreman.click('[data-room=west]');
-  check('初始：西卧室为住户使用（不受工长占用影响）', (await waitRoom(foreman, '西卧室')).includes('住户使用'));
-  await foreman.click('[data-room=east]');
-  await waitRoom(foreman, '东卧室');
+  // 2) 逐条到第 30 条 -------------------------------------------------------
+  for (let i = 0; i < 29; i += 1) await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '30', { timeout: 5000 });
+  const n30Text = (await page.locator('#lines li[aria-current="true"]').textContent()).trim();
+  check('[序列] 键盘逐条到达第 30 条（第 1 段末）', (await activeN()) === '30' && n30Text === history.A01[29], `n=${await activeN()} ${n30Text}`);
+  check('[序列] 第 30 条仍在首段 30 行窗口内', (await readout()).includes('第 1 段（1–30）'), await readout());
 
-  // 2. 清理前拒绝返用
-  await owner.click('#submit');
-  const reject1 = await text(owner, '#result');
-  check('清理事实未送达时业主确认被拒绝', reject1.includes('拒绝') && reject1.includes('清理事实'), reject1);
-  check('拒绝后占用仍为工组、授权仍有效、无收讫',
-    (await text(owner, '#f-occupant')).includes('工组使用') &&
-    (await text(owner, '#f-auth')).includes('授权有效') &&
-    (await text(owner, '#f-receipt')) === '尚无收讫');
+  // 3) 再按一次到第 31 条（跨段，重建第 2 段）------------------------------
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '31', { timeout: 5000 });
+  const n31Text = (await page.locator('#lines li[aria-current="true"]').textContent()).trim();
+  check('[序列] 再按 ↓ 到达第 31 条（进入第 2 段）', (await activeN()) === '31' && n31Text === history.A01[30], `n=${await activeN()} ${n31Text}`);
+  const ro31 = await readout();
+  check('[序列] 读数显示第 31/180 · 第 2 段（31–60）', ro31.includes('第 31 / 180') && ro31.includes('第 2 段（31–60）'), ro31);
+  const seg2Rows = await page.$$eval('#lines li[data-history-row]', (ls) => ls.map((l) => Number(l.dataset.n)));
+  check('[序列] 第 2 段仅挂载 30 行且条号为 31–60', seg2Rows.length === 30 && seg2Rows[0] === 31 && seg2Rows[29] === 60,
+    `count=${seg2Rows.length} range=${seg2Rows[0]}–${seg2Rows[29]}`);
+  check('[序列] 第 31 条所在行持有焦点（键盘续读位置）',
+    await page.evaluate(() => document.activeElement?.dataset?.n === '31' && document.activeElement?.dataset?.item === 'A01'),
+    await page.evaluate(() => `${document.activeElement?.tagName}#${document.activeElement?.id} n=${document.activeElement?.dataset?.n}`));
+  await page.screenshot({ path: join(HERE, 'results', 'shot-a01-n31-seg2.png'), fullPage: true });
 
-  // 3. 工长登记清理，业主视角即时收到事实
-  await foreman.click('#clean');
-  await owner.waitForFunction(() => document.getElementById('f-cleaning').textContent.includes('业主已收到'), { timeout: 3000 });
-  check('登记清理后业主即时收到本次清理事实', (await text(owner, '#f-cleaning')).includes('HJ-E17'));
-  const revBefore = await text(foreman, '#f-revision');
+  // 4) 暂离 A01，切到 A02 --------------------------------------------------
+  await page.focus('#A02');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.getElementById('history').hidden === true, { timeout: 5000 });
+  await page.waitForFunction(() => window.__furniture.state().parked?.item === 'A01', { timeout: 5000 });
+  const leaveRetained = await page.locator('#parked li[data-history-row][data-item="A01"]').count();
+  const parkedState = await page.evaluate(() => window.__furniture.state().parked);
+  const metricsAfterLeave = await page.evaluate(() => ({
+    leave: window.__furniture.metrics.leaveRetainedRows,
+    a01Leave: window.__furniture.metrics.a01LeaveRetainedRows,
+  }));
+  results.metrics.leaveRetainedRows = leaveRetained;
+  check('[计量] 暂离 A01 时保留（隐藏 #parked）行数 = 30', leaveRetained === 30,
+    `parkedDom=${leaveRetained} hook=${metricsAfterLeave.leave} a01Event=${metricsAfterLeave.a01Leave} state=${JSON.stringify(parkedState)}`);
+  check('[切件] 目录当前选中 A02，历史面板已收起', (await page.textContent('#chosen')).includes('A02'), await page.textContent('#chosen'));
+  await page.screenshot({ path: join(HERE, 'results', 'shot-switched-a02.png'), fullPage: true });
 
-  // 4. 旧刷新晚到：先发起刷新（650ms 链路），业主在回包到达前确认返用
-  await foreman.click('#refresh');
-  await owner.waitForTimeout(80); // 刷新请求已在途
-  await owner.click('#submit');
-  await foreman.waitForFunction(() => document.getElementById('result').textContent.includes('过期'), { timeout: 5000 });
-  const staleMsg = await text(foreman, '#result');
-  check('返用后才到的旧刷新被判过期并丢弃', staleMsg.includes('过期') && staleMsg.includes('丢弃'), staleMsg);
+  // 5) 打开 A02 并读末条 ----------------------------------------------------
+  await page.focus('#read');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#lines li[data-item="A02"][data-n="1"]', { timeout: 8000 });
+  await page.keyboard.press('End');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '180', { timeout: 5000 });
+  const a02LastText = (await page.locator('#lines li[aria-current="true"]').textContent()).trim();
+  const roA02 = await readout();
+  check('[A02] 末条严格是 A02 · 180 · TMP（数据隔离，不串 A01/E17）',
+    a02LastText === history.A02[179] && a02LastText.includes('A02 · 180 · TMP') && !a02LastText.includes('E17'),
+    a02LastText);
+  check('[A02] 读数为第 180/180 · 第 6 段（151–180）且末条地点 TMP',
+    roA02.includes('第 180 / 180') && roA02.includes('第 6 段（151–180）') && roA02.includes('TMP'), roA02);
+  const a02VisibleItems = await page.$$eval('#lines li[data-history-row]', (ls) => [...new Set(ls.map((l) => l.dataset.item))]);
+  check('[A02] 当前段所有行都属于 A02（无 A01 串件）', a02VisibleItems.length === 1 && a02VisibleItems[0] === 'A02',
+    a02VisibleItems.join(','));
+  const rowsAtA02Last = await histRowCount();
+  check('[上限] A02 末段浏览时 DOM 历史条目 = 可见30 + 隐藏保留30 = 60 ≤ 70', rowsAtA02Last === 60, `rows=${rowsAtA02Last}`);
+  await page.screenshot({ path: join(HERE, 'results', 'shot-a02-last-tmp.png'), fullPage: true });
 
-  // 5. 两个视角核对占用、授权、收讫
-  const occO = await text(owner, '#f-occupant');
-  const occF = await text(foreman, '#f-occupant');
-  const authF = await text(foreman, '#f-auth');
-  const authO = await text(owner, '#f-auth');
-  check('确认后东卧室转住户使用（双视角一致）', occO.includes('住户使用') && occF.includes('住户使用'), `${occO} | ${occF}`);
-  check('原工长授权即时结束且为终态（双视角一致）', authF.includes('授权已结束') && authO.includes('授权已结束'), `${authO} | ${authF}`);
-  const receiptText = await text(owner, '#f-receipt');
-  check('确认时生成唯一收讫 R-HJ-E17', receiptText.startsWith('R-HJ-E17'), receiptText);
-  check('收讫台账仅 1 条', await owner.locator('#receipts li').count() === 1);
-  const revAfter = await text(foreman, '#f-revision');
-  check('事实链推动 revision 递增', Number(revAfter) > Number(revBefore), `${revBefore} -> ${revAfter}`);
+  // 6) 切回 A01 -------------------------------------------------------------
+  await page.focus('#A01');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.getElementById('history').hidden === true, { timeout: 5000 });
+  const parkedAfterBack = await page.$$eval('#parked li[data-history-row]', (ls) => ({
+    total: ls.length,
+    items: [...new Set(ls.map((l) => l.dataset.item))],
+  }));
+  check('[切回] 切回 A01 时隐藏保留段换为 A02 的 30 行，旧 A01 暂存节点已释放',
+    parkedAfterBack.total === 30 && parkedAfterBack.items.length === 1 && parkedAfterBack.items[0] === 'A02',
+    JSON.stringify(parkedAfterBack));
 
-  // 6. 远程快照 available=true 也不能复活授权/改变占用
-  const planText = await text(foreman, '#plan');
-  check('远程计划 available=true 仅展示，未复活授权', planText.includes('available=true') && planText.includes('不改变占用与授权'), planText.replace(/\s+/g, ' ').slice(0, 160));
+  // 在“恢复打开”前安装独立的新建行计数器（MutationObserver）。
+  await page.evaluate(() => {
+    window.__restoreAdded = 0;
+    const obs = new MutationObserver((muts) => {
+      for (const m of muts) for (const n of m.addedNodes) {
+        if (n.nodeType === 1 && n.matches && n.matches('li[data-history-row]')) window.__restoreAdded += 1;
+      }
+    });
+    obs.observe(document.getElementById('lines'), { childList: true });
+    window.__restoreObs = obs;
+  });
 
-  // 7. 原工长再次申请入场 -> 拒绝
-  await foreman.click('#enter');
-  const enterMsg = await text(foreman, '#result');
-  check('原工长再次申请入场被拒绝', enterMsg.includes('拒绝入场') && enterMsg.includes('授权'), enterMsg);
+  // 7) 重新打开 A01：必须恢复到离开前所在段（第 2 段，游标 31）--------------
+  await page.focus('#read');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '31', { timeout: 8000 });
+  await page.waitForFunction(() => document.getElementById('pos-readout').textContent.includes('第 2 段（31–60）'), { timeout: 5000 });
+  const restoredRows = await page.$$eval('#lines li[data-history-row]', (ls) => ls.map((l) => Number(l.dataset.n)));
+  const restoredActiveText = (await page.locator('#lines li[aria-current="true"]').textContent()).trim();
+  const restoreAdded = await page.evaluate(() => window.__restoreAdded);
+  const hookRestore = await page.evaluate(() => ({
+    created: window.__furniture.metrics.restoreCreatedRows,
+    a01Created: window.__furniture.metrics.a01RestoreCreatedRows,
+    event: window.__furniture.metrics.restoreEvents.find((e) => e.item === 'A01'),
+    state: window.__furniture.state(),
+  }));
+  results.metrics.restoreCreatedRows = restoreAdded;
+  check('[恢复] 重开 A01 恢复到离开前所在段（第 2 段 31–60）',
+    restoredRows.length === 30 && restoredRows[0] === 31 && restoredRows[29] === 60,
+    `range=${restoredRows[0]}–${restoredRows[29]} count=${restoredRows.length}`);
+  check('[恢复] 恢复后游标/焦点回到第 31 条且内容为 A01 · 031',
+    restoredActiveText === history.A01[30] &&
+    await page.evaluate(() => document.activeElement?.dataset?.n === '31'),
+    `${restoredActiveText} activeN=${await activeN()}`);
+  check('[计量] 恢复时 #lines 新建行数 = 30（独立 MutationObserver）', restoreAdded === 30, `observerAdded=${restoreAdded}`);
+  check('[计量] 应用钩子记录 A01 恢复新建 30 行、事件游标 31',
+    hookRestore.created === 30 && hookRestore.a01Created === 30 && hookRestore.event?.createdRows === 30 && hookRestore.event?.cursorN === 31,
+    JSON.stringify(hookRestore.event));
+  const rowsAtRestore = await histRowCount();
+  check('[上限] 恢复后 DOM 历史条目 = 重建 A01 30 + 隐藏保留 A02 30 = 60 ≤ 70', rowsAtRestore === 60, `rows=${rowsAtRestore}`);
+  await page.screenshot({ path: join(HERE, 'results', 'shot-a01-restored-seg2.png'), fullPage: true });
 
-  // 8. 同号重试 -> 同一张收讫，不新增、不改 revision
-  await owner.click('#submit');
-  const retryMsg = await text(owner, '#result');
-  check('同号重试返回同一张收讫', retryMsg.includes('同号重试') && retryMsg.includes('R-HJ-E17'), retryMsg);
-  check('重试后台账仍仅 1 条', await owner.locator('#receipts li').count() === 1);
-  check('重试不产生新 revision', (await text(owner, '#f-revision')) === revAfter);
+  // 8) 最后返回 A02 的目录入口，焦点回到该件 -------------------------------
+  await page.focus('#A02');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.getElementById('history').hidden === true, { timeout: 5000 });
+  const focusId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
+  const curAfterNav = await page.evaluate(() => window.__furniture.state().current);
+  check('[收尾导航] 返回 A02 目录入口后焦点回到 #A02', focusId === 'A02' && curAfterNav === 'A02', `active=${focusId} current=${curAfterNav}`);
+  const parkedA01 = await page.locator('#parked li[data-history-row][data-item="A01"]').count();
+  check('[收尾导航] A01 恢复段在切到 A02 时保留进隐藏 #parked（30 行，仍计入上限）', parkedA01 === 30, `parkedA01=${parkedA01}`);
+  await page.screenshot({ path: join(HERE, 'results', 'shot-a02-dir-focus.png'), fullPage: true });
 
-  // 9. 西卧室与客厅状态始终为住户使用
-  await owner.click('[data-room=west]');
-  const westFinal = await waitRoom(owner, '西卧室');
-  check('演练后西卧室仍为住户使用', westFinal.includes('住户使用'), westFinal);
-  await owner.click('[data-room=living]');
-  const livingLine = await waitRoom(owner, '客厅');
-  check('客厅始终为住户使用', livingLine.includes('住户使用'), livingLine);
-  await owner.click('[data-room=east]');
-  const eastFinal = await waitRoom(owner, '东卧室');
-  check('演练后东卧室保持住户使用', eastFinal.includes('住户使用'), eastFinal);
+  // 9) 实际确认 A02 归位 ----------------------------------------------------
+  await page.click('#receive');
+  await page.waitForSelector('#receipts li[data-item="A02"]', { timeout: 5000 });
+  const a02Result = (await page.locator('#result').textContent()).trim();
+  const a02ReceiptText = (await page.locator('#receipts li[data-item="A02"]').textContent()).trim();
+  check('[归位] A02 实际确认归位并生成唯一收讫 R-FN-A02',
+    a02Result.includes('实际确认归位') && a02Result.includes('R-FN-A02') && a02ReceiptText.includes('R-FN-A02'),
+    a02Result.slice(0, 120));
+  check('[身份] A02 收讫沿用 E17/东卧室/住户/工长身份',
+    a02ReceiptText.includes('东卧室') && a02ReceiptText.includes('E17') &&
+    a02ReceiptText.includes('林晚晴') && a02ReceiptText.includes('赵磊') && a02ReceiptText.includes('HJ-E17'),
+    a02ReceiptText.replace(/\s+/g, ' ').slice(0, 180));
+  check('[台账] 确认后归位回执仅 1 条', await page.locator('#receipts li').count() === 1,
+    `count=${await page.locator('#receipts li').count()}`);
+  check('[目录] A02 徽标变为已归位 R-FN-A02', (await page.locator('#A02 [data-badge]').textContent()).includes('已归位 · R-FN-A02'),
+    await page.locator('#A02 [data-badge]').textContent());
+  await page.screenshot({ path: join(HERE, 'results', 'shot-a02-confirmed.png'), fullPage: true });
 
-  // 10. 工长页面再次刷新（即时回包）也不能改写终态
-  await foreman.click('#refresh');
-  await foreman.waitForFunction(() => !document.getElementById('result').textContent.includes('链路'), { timeout: 5000 });
-  check('返用后的任何刷新都保持授权终态', (await text(foreman, '#f-auth')).includes('授权已结束'));
-  await foreman.click('#enter');
-  check('终态下再次申请入场仍拒绝', (await text(foreman, '#result')).includes('拒绝入场'));
+  // 10) 无标签椅被拒 --------------------------------------------------------
+  await page.click('#unknown');
+  const rejectMsg = (await page.locator('#result').textContent()).trim();
+  check('[拒绝] 无标签椅被拒绝归位且明示标签未确认',
+    rejectMsg.includes('无标签') && rejectMsg.includes('拒绝'), rejectMsg);
+  check('[拒绝] 拒绝不产生收讫（台账仍 1 条）', await page.locator('#receipts li').count() === 1,
+    `count=${await page.locator('#receipts li').count()}`);
 
-  // 11. 新文档冷开（同浏览器、无内存状态）：终态须从 localStorage 恢复，不能回到可入场
-  const cold = await context.newPage();
-  await cold.goto(BASE + '/foreman.html');
-  await cold.waitForFunction(() => document.getElementById('f-auth').textContent.includes('授权已结束'));
-  check('冷开恢复：授权保持终态', (await text(cold, '#f-auth')).includes('授权已结束'));
-  check('冷开恢复：东卧室仍为住户使用', (await text(cold, '#f-occupant')).includes('住户使用'));
-  check('冷开恢复：同一张收讫仍在', (await text(cold, '#f-receipt')).startsWith('R-HJ-E17'));
-  await cold.locator('[data-room=west]').click();
-  const coldWest = await waitRoom(cold, '西卧室');
-  check('冷开恢复：西卧室仍为住户使用', coldWest.includes('住户使用'), coldWest);
-  await cold.click('#enter');
-  check('冷开恢复后申请入场仍拒绝', (await text(cold, '#result')).includes('拒绝入场'));
-  await cold.close();
+  // 11) 同号复核：A02 再确认不新增回执 -------------------------------------
+  await page.click('#receive');
+  const dupMsg = (await page.locator('#result').textContent()).trim();
+  check('[幂等] A02 同号复核返回同一张 R-FN-A02 且提示不新增回执',
+    dupMsg.includes('同号复核') && dupMsg.includes('R-FN-A02'), dupMsg);
+  check('[幂等] 同号复核后台账仍仅 1 条、A02 回执仍 1 张',
+    (await page.locator('#receipts li').count()) === 1 &&
+    (await page.locator('#receipts li[data-item="A02"]').count()) === 1,
+    `total=${await page.locator('#receipts li').count()} a02=${await page.locator('#receipts li[data-item="A02"]').count()}`);
 
-  await owner.screenshot({ path: join(HERE, 'results', 'shot-owner-final.png'), fullPage: true });
-  await foreman.screenshot({ path: join(HERE, 'results', 'shot-foreman-final.png'), fullPage: true });
+  // 12) 六件逐件按标签确认其余 A01/A03/A04/A05（无批量按钮）----------------
+  for (const id of ['A01', 'A03', 'A04', 'A05']) {
+    await page.click(`#${id}`);
+    await page.click('#receive');
+    await page.waitForSelector(`#receipts li[data-item="${id}"]`, { timeout: 5000 });
+    const msg = (await page.locator('#result').textContent()).trim();
+    check(`[逐件确认] ${id} 按标签确认归位（R-FN-${id}）`,
+      msg.includes(id) && msg.includes('实际确认归位') && msg.includes(`R-FN-${id}`), msg.slice(0, 100));
+  }
+  // A01 再做一次同号复核，确认多件后幂等仍成立。
+  await page.click('#A01');
+  await page.click('#receive');
+  const dupA01 = (await page.locator('#result').textContent()).trim();
+  check('[幂等] A01 同号复核同样不新增回执', dupA01.includes('同号复核') && dupA01.includes('R-FN-A01'), dupA01);
+
+  // 13) G06 封签柜：确认归位被规则拒绝，封签核对留痕但不算归位 --------------
+  await page.click('#G06');
+  await page.click('#receive');
+  const g06Reject = (await page.locator('#result').textContent()).trim();
+  check('[G06] 对封签柜点确认归位被拒绝（仍在 TMP，不判归位）',
+    g06Reject.includes('G06') && g06Reject.includes('TMP') && (g06Reject.includes('不能') || g06Reject.includes('拒绝')),
+    g06Reject);
+  await page.click('#seal-check');
+  await page.waitForSelector('#custody-log li[data-custody="G06"]', { timeout: 5000 });
+  const sealMsg = (await page.locator('#result').textContent()).trim();
+  check('[G06] 封签核对完成并留痕（铅封完好 / 仍在 TMP / 非归位收讫）',
+    sealMsg.includes('封签核对') && sealMsg.includes('TMP'), sealMsg);
+  check('[G06] 封签核对记录 1 条且不进入归位台账',
+    (await page.locator('#custody-log li').count()) === 1 && (await page.locator('#receipts li').count()) === 5,
+    `custody=${await page.locator('#custody-log li').count()} receipts=${await page.locator('#receipts li').count()}`);
+
+  // 14) 终态：五件已归、G06 待归 -------------------------------------------
+  const finalState = await page.evaluate(() => window.__furniture.state());
+  const summary = (await page.locator('#summary').textContent()).trim();
+  const board = (await page.locator('#room-board').textContent()).trim();
+  const g06Badge = (await page.locator('#G06 [data-badge]').textContent()).trim();
+  const doneBadges = await page.$$eval('.dir-item', (bs) => bs.filter((b) => b.classList.contains('is-done')).map((b) => b.dataset.item));
+  check('[终态] 收讫台账恰为 A01–A05 五张，G06 不在其中',
+    finalState.received.length === 5 && ['A01', 'A02', 'A03', 'A04', 'A05'].every((id) => finalState.received.includes(id)) &&
+    !finalState.received.includes('G06'), JSON.stringify(finalState.received));
+  check('[终态] 摘要明示 5 件已归 · 1 件待归且 G06 在 TMP',
+    summary.includes('5 件已归') && summary.includes('1 件待归') && summary.includes('G06') && summary.includes('TMP'), summary);
+  check('[终态] 东卧室看板：A01–A05 均已归位、G06 唯一待归',
+    board.includes('A01–A05') && board.includes('均已按标签确认归位') && board.includes('G06') && board.includes('待归'),
+    board.replace(/\s+/g, ' '));
+  check('[终态] 目录徽标：五件已归位、G06 为待归 · TMP',
+    doneBadges.length === 5 && g06Badge.includes('待归') && g06Badge.includes('TMP'),
+    `done=${doneBadges.join(',')} g06badge=${g06Badge}`);
+  await page.screenshot({ path: join(HERE, 'results', 'shot-final-ledger.png'), fullPage: true });
+
+  // 15) 额外：打开 G06 历史读末条，验证第六件数据同样隔离且上限不破 ----------
+  await page.click('#read');
+  await page.waitForSelector('#lines li[data-item="G06"][data-n="1"]', { timeout: 8000 });
+  await page.keyboard.press('End');
+  await page.waitForFunction(() => document.querySelector('#lines li[aria-current="true"]')?.dataset.n === '64', { timeout: 5000 });
+  const g06Last = (await page.locator('#lines li[aria-current="true"]').textContent()).trim();
+  check('[G06历史] 末条为 G06 · 064 · TMP', g06Last === history.G06[63], g06Last);
+  await page.click('#close');
+  await page.waitForFunction(() => document.getElementById('history').hidden === true);
+  check('[返回目录] close 后焦点回到当前件 G06 目录入口',
+    await page.evaluate(() => document.activeElement?.id === 'G06'),
+    await page.evaluate(() => document.activeElement?.id));
+
+  // 16) 全程 DOM 历史条目峰值（独立采样，含隐藏）---------------------------
+  await page.waitForTimeout(150);
+  const cap = await capAt();
+  const appPeak = await page.evaluate(() => window.__furniture.metrics.peakAttachedRows);
+  results.metrics.domPeakSampled = cap.maxHist;
+  results.metrics.domPeakAllLi = cap.maxAllLi;
+  results.metrics.appPeak = appPeak;
+  results.metrics.cap = ROW_CAP;
+  check(`[上限] 全程挂在 DOM 的历史条目任一时刻 ≤ ${ROW_CAP}（含 #parked 隐藏条；独立采样峰值 ${cap.maxHist}）`,
+    cap.maxHist <= ROW_CAP, `sampledMaxHist=${cap.maxHist} sampledMaxAllLi=${cap.maxAllLi} appPeak=${appPeak} ticks=${cap.ticks}`);
+  check('[上限] 应用侧计数峰值与独立采样一致（60）', appPeak === 60 && cap.maxHist === 60, `app=${appPeak} sampled=${cap.maxHist}`);
+  check('[健壮] 主序列无页面脚本错误', errors.length === 0, errors.join(' | ').slice(0, 300));
+
+  results.scenario = {
+    leaveRetainedRows: results.metrics.leaveRetainedRows,
+    restoreCreatedRows: results.metrics.restoreCreatedRows,
+    domPeakSampled: cap.maxHist,
+    domPeakAllLi: cap.maxAllLi,
+    appPeak,
+    cap: ROW_CAP,
+    events: await page.evaluate(() => window.__furniture.metrics.events),
+    errors,
+  };
+
+  // 17) 同上下文新文档冷开：收讫/终态从 localStorage 恢复 --------------------
+  const cold2 = await context.newPage();
+  await cold2.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
+  await cold2.waitForFunction(() => window.__furniture && window.__furniture.state().received.length === 5, { timeout: 8000 });
+  const cold2State = await cold2.evaluate(() => window.__furniture.state());
+  check('[冷开恢复] 新文档冷开后五张收讫与终态从 localStorage 恢复',
+    cold2State.received.length === 5 && cold2State.attachedHistoryRows === 0 &&
+    (await cold2.locator('#summary').textContent()).includes('5 件已归'),
+    JSON.stringify({ received: cold2State.received, rows: cold2State.attachedHistoryRows }));
+  await cold2.screenshot({ path: join(HERE, 'results', 'shot-cold-restore.png'), fullPage: true });
+  await cold2.close();
 
   await context.close();
+  return results.scenario;
 }
 
-const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+const { chromium } = await loadPlaywright();
+const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
 try {
-  await coldStartProbe(browser, '/index.html', '业主');
-  await coldStartProbe(browser, '/foreman.html', '工长');
-  await drill(browser);
+  const history = await readHistoryData();
+  check('数据基线：A01/A02 各 180 条且末条 E17/TMP',
+    history.A01.length === 180 && history.A02.length === 180 &&
+    history.A01[179] === 'A01 · 180 · E17' && history.A02[179] === 'A02 · 180 · TMP',
+    `${history.A01[179]} | ${history.A02[179]}`);
+  await coldOpenProbe(browser, history);
+  await mainScenario(browser, history);
 } finally {
   await browser.close();
 }
@@ -240,26 +448,36 @@ results.finishedAt = new Date().toISOString();
 results.failures = failures;
 mkdirSync(join(HERE, 'results'), { recursive: true });
 writeFileSync(join(HERE, 'results', 'verify.json'), JSON.stringify(results, null, 2), 'utf-8');
+writeFileSync(join(HERE, 'results', 'furniture-metrics.json'), JSON.stringify({
+  question: '173-5',
+  leaveRetainedRows: results.metrics.leaveRetainedRows,
+  restoreCreatedRows: results.metrics.restoreCreatedRows,
+  domHistoryRowPeakSampled: results.metrics.domPeakSampled,
+  domAllLiPeakSampled: results.metrics.domPeakAllLi,
+  appPeakAttached: results.metrics.appPeak,
+  cap: ROW_CAP,
+  allChecksPassed: failures === 0,
+  failures,
+  finishedAt: results.finishedAt,
+}, null, 2), 'utf-8');
 
 const md = [];
-md.push('# Chromium 浏览器验证记录', '');
-md.push(`- 时间：${results.startedAt}`, `- 地址：${BASE}`, `- 结论：${failures === 0 ? '全部通过' : failures + ' 项失败'}`, '');
-md.push('## 一、冷开请求与字节统计（禁缓存真冷开，transferSize 为实际网络字节）', '');
-for (const p of results.coldStarts) {
-  const a = p.phase1_onlyEast, b = p.phase2_switchWest, c = p.phase3_backToEast, d = p.phase4_openArchive;
-  md.push(`### ${p.role}入口（${p.entry}）`, '');
-  md.push('| 阶段 | 请求数 | 字节 | 房间结果 |', '| --- | --- | --- | --- |');
-  md.push(`| 首次只看东卧室（首份资料稳定前） | ${a.requests} | ${a.transferBytes} B（${a.transferKiB} KiB，预算 48 KiB） | ${a.roomResult} |`);
-  md.push(`| 继续切换西卧室新增 | ${b.addedRequests} | ${b.addedBytes} B | ${b.roomResult} |`);
-  md.push(`| 回切东卧室新增 | ${c.addedRequests} | ${c.addedBytes} B | 命中内存缓存，零请求 |`);
-  md.push(`| 点击后才下载详细归档 | ${d.addedRequests} | ${d.addedBytes} B | archive.json 懒加载 |`, '');
-  md.push('首阶段请求明细：', '');
-  for (const r of a.resources) md.push(`- \`${r.name}\` — ${r.transferSize} B`);
-  md.push('');
-}
-md.push('## 二、交接演练断言', '', '| # | 检查项 | 结果 | 备注 |', '| --- | --- | --- | --- |');
-results.checks.forEach((c, i) => md.push(`| ${i + 1} | ${c.name} | ${c.ok ? 'PASS' : 'FAIL'} | ${String(c.detail).replace(/\|/g, '/').replace(/\s+/g, ' ').slice(0, 200)} |`));
+md.push('# 既有家具归位工作台 · Chromium 验证记录（question 173-5）', '');
+md.push(`- 时间：${results.startedAt} → ${results.finishedAt}`);
+md.push(`- 地址：${BASE}（Playwright Chromium，headless，禁缓存上下文）`);
+md.push(`- 结论：${failures === 0 ? '全部通过' : failures + ' 项失败'}（共 ${results.checks.length} 项断言）`, '');
+md.push('## 题面要求提交的两行数与 DOM 上限', '');
+md.push('| 指标 | 数值 | 说明 |', '| --- | --- | --- |');
+md.push(`| 暂离 A01 时保留的行数 | **${results.metrics.leaveRetainedRows}** | 读到第 31 条（第 2 段 31–60）后切 A02，当前段 30 个 <li> 整体移入隐藏 \`#parked\`，隐藏条计入 DOM |`);
+md.push(`| 切回 A01 恢复时新建的行数 | **${results.metrics.restoreCreatedRows}** | 重开历史按离开段重建第 2 段，MutationObserver 独立计数新建 30 个 <li>，游标/焦点恢复到第 31 条 |`);
+md.push(`| DOM 历史条目峰值（独立采样，含隐藏） | **${results.metrics.domPeakSampled} / 上限 ${ROW_CAP}** | 可见段 30 + 隐藏保留段 30 = 60；应用侧计数峰值 ${results.metrics.appPeak} |`);
+md.push(`| 全文档 <li> 峰值（含台账） | ${results.metrics.domPeakAllLi} | 远低于 70 |`, '');
+md.push('## 断言明细', '', '| # | 检查项 | 结果 | 备注 |', '| --- | --- | --- | --- |');
+results.checks.forEach((c, i) => md.push(`| ${i + 1} | ${c.name} | ${c.ok ? 'PASS' : 'FAIL'} | ${String(c.detail).replace(/\|/g, '/').replace(/\s+/g, ' ').slice(0, 220)} |`));
+md.push('', '## 关键事件流（应用钩子记录）', '');
+for (const ev of results.scenario?.events || []) md.push(`- \`${ev.type}\` ${JSON.stringify(ev).replace(/`/g, "'")}`);
 writeFileSync(join(HERE, 'results', 'verify.md'), md.join('\n') + '\n', 'utf-8');
 
-console.log(`\n报告已写入 tests/results/verify.md 与 verify.json；失败 ${failures} 项`);
+console.log(`\n报告已写入 tests/results/verify.md、verify.json、furniture-metrics.json；失败 ${failures} 项`);
+console.log(`核心计量：暂离保留 ${results.metrics.leaveRetainedRows} 行 / 恢复新建 ${results.metrics.restoreCreatedRows} 行 / DOM 峰值 ${results.metrics.domPeakSampled}≤${ROW_CAP}`);
 process.exit(failures === 0 ? 0 : 1);
